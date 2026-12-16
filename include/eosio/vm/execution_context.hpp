@@ -338,12 +338,15 @@ namespace eosio { namespace vm {
                   (_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * (_remaining_call_depth + 1) +
                  sizeof...(Args) + 4 /* scratch space */;
                stack_allocator alt_stack(maximum_stack_usage * sizeof(native_value));
-               // reserve 24 bytes for data accessed by inline assembly
-               void* stack = alt_stack.top();
-               if(stack) {
-                  stack = static_cast<char*>(stack) - 24;
-               }
                auto fn = reinterpret_cast<native_value (*)(void*, void*)>(_mod->jit_mod->jit_code_offset[func_index - _mod->jit_mod->get_imported_functions_size()] + _mod->allocator._code_base);
+
+               // The signal frame is set up on the stack the generated code runs on, so every siglongjmp out of
+               // generated code, a host call or the signal handler stays on that stack.
+               auto run_generated_code = [&]() {
+                  vm::invoke_with_signal_handler([&]() {
+                     result = execute<sizeof...(Args)>(args_raw, fn, this, base_type::linear_memory());
+                  }, &handle_signal, _mod->allocator, base_type::get_wasm_allocator());
+               };
 
                if constexpr(EnableBacktrace) {
                   sigset_t block_mask;
@@ -355,14 +358,9 @@ namespace eosio { namespace vm {
                      this->_bottom_frame = nullptr;
                      pthread_sigmask(SIG_UNBLOCK, &block_mask, nullptr);
                   }};
-
-                  vm::invoke_with_signal_handler([&]() {
-                     result = execute<sizeof...(Args)>(args_raw, fn, this, base_type::linear_memory(), stack);
-                  }, &handle_signal, _mod->allocator, base_type::get_wasm_allocator());
+                  alt_stack.run(run_generated_code);
                } else {
-                  vm::invoke_with_signal_handler([&]() {
-                     result = execute<sizeof...(Args)>(args_raw, fn, this, base_type::linear_memory(), stack);
-                  }, &handle_signal, _mod->allocator, base_type::get_wasm_allocator());
+                  alt_stack.run(run_generated_code);
                }
             }
          } catch(wasm_exit_exception&) {
@@ -490,26 +488,19 @@ namespace eosio { namespace vm {
 #ifdef __x86_64__
       /* TODO abstract this and clean this up a bit, this really doesn't belong here */
       template<int Count>
-      static native_value execute(native_value* data, native_value (*fun)(void*, void*), jit_execution_context* context, void* linear_memory, void* stack) {
+      static native_value execute(native_value* data, native_value (*fun)(void*, void*), jit_execution_context* context, void* linear_memory) {
          static_assert(sizeof(native_value) == 8, "8-bytes expected for native_value");
          native_value result;
          unsigned stack_check = context->_remaining_call_depth;
          // TODO refactor this whole thing to not need all of this, should be generated from the backend
          // currently ignoring register c++17 warning
-         register void* stack_top asm ("r12") = stack;
+         register void* caller_sp asm ("r12") = nullptr;
          // 0x1f80 is the default MXCSR value
 #define ASM_CODE(before, after)                                         \
          asm volatile(                                                  \
-            "test %[stack_top], %[stack_top]; "                          \
-            "jnz 3f; "                                                   \
-            "mov %%rsp, %[stack_top]; "                                  \
+            "mov %%rsp, %[caller_sp]; "                                  \
             "sub $0x98, %%rsp; " /* red-zone + 24 bytes*/                \
-            "mov %[stack_top], (%%rsp); "                                \
-            "jmp 4f; "                                                   \
-            "3: "                                                        \
-            "mov %%rsp, (%[stack_top]); "                                \
-            "mov %[stack_top], %%rsp; "                                  \
-            "4: "                                                        \
+            "mov %[caller_sp], (%%rsp); "                                \
             "stmxcsr 16(%%rsp); "                                        \
             "mov $0x1f80, %%rax; "                                       \
             "mov %%rax, 8(%%rsp); "                                      \
@@ -532,7 +523,7 @@ namespace eosio { namespace vm {
             "mov (%%rsp), %%rsp; "                                       \
             /* Force explicit register allocation, because otherwise it's too hard to get the clobbers right. */ \
             : [result] "=&a" (result), /* output, reused as a scratch register */ \
-              [data] "+d" (data), [fun] "+c" (fun), [stack_top] "+r" (stack_top) /* input only, but may be clobbered */ \
+              [data] "+d" (data), [fun] "+c" (fun), [caller_sp] "+r" (caller_sp) /* scratch */ \
             : [context] "D" (context), [linear_memory] "S" (linear_memory), \
               [StackOffset] "n" (Count*8), [Count] "n" (Count), "b" (stack_check) /* input */ \
             : "memory", "cc", /* clobber */                              \

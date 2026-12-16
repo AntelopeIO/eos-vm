@@ -130,3 +130,12 @@ target_compile_definitions(unit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS)
 add_executable( spec_test_generator ${CMAKE_CURRENT_SOURCE_DIR}/spec_test_generator/spec_test_generator.cpp )
 
 catch_discover_tests( unit_tests )
+
+# Its own executable, so every eos-vm longjmp in it is the fortified one whatever the build type. The check lives
+# in glibc and is chosen where longjmp is called, which for a header-only library is the test itself.
+add_executable(fortified_exit_tests main.cpp alternate_stack_exit_tests.cpp)
+target_link_libraries(fortified_exit_tests eos-vm Catch2::Catch2)
+target_compile_definitions(fortified_exit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS)
+target_compile_options(fortified_exit_tests PRIVATE -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+
+catch_discover_tests( fortified_exit_tests )
