@@ -19,6 +19,18 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// Defined in AddressSanitizer builds, which must be told when execution moves to another stack.
+#if defined(__SANITIZE_ADDRESS__)
+#define EOS_VM_ASAN_FIBERS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define EOS_VM_ASAN_FIBERS 1
+#endif
+#endif
+#ifdef EOS_VM_ASAN_FIBERS
+#include <sanitizer/common_interface_defs.h>
+#endif
+
 namespace eosio { namespace vm {
    class bounded_allocator {
     public:
@@ -94,8 +106,30 @@ namespace eosio { namespace vm {
             auto guarded = [&]() noexcept {
                try { f(); } catch (...) { error = std::current_exception(); }
             };
+#ifdef EOS_VM_ASAN_FIBERS
+            // AddressSanitizer tracks one stack per thread. Unless told about the switch, it measures a siglongjmp
+            // made on this stack against the caller's stack bounds, skips its cleanup ("ASan is ignoring requested
+            // __asan_handle_no_return") and leaves the redzones of the frames jumped over poisoned, which later
+            // reports as a false stack-buffer-overflow. Every siglongjmp out of `f` lands on this stack, so the
+            // switch is entered and left exactly once per call.
+            struct call {
+               decltype(guarded)& g;
+               const void* caller_bottom = nullptr;
+               std::size_t caller_size   = 0;
+            } c{guarded};
+            void* caller_fake_stack = nullptr;
+            __sanitizer_start_switch_fiber(&caller_fake_stack, _ptr, _size);
+            call_on_stack(static_cast<char*>(top()) - saved_sp_slot_size, [](void* data) {
+               auto& c = *static_cast<call*>(data);
+               __sanitizer_finish_switch_fiber(nullptr, &c.caller_bottom, &c.caller_size);
+               c.g();
+               __sanitizer_start_switch_fiber(nullptr, c.caller_bottom, c.caller_size);
+            }, &c);
+            __sanitizer_finish_switch_fiber(caller_fake_stack, nullptr, nullptr);
+#else
             call_on_stack(static_cast<char*>(top()) - saved_sp_slot_size,
                           [](void* data) { (*static_cast<decltype(guarded)*>(data))(); }, &guarded);
+#endif
             if (error)
                std::rethrow_exception(std::move(error));
             return;
