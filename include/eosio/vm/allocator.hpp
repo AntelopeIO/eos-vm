@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <set>
 #include <memory>
@@ -17,6 +18,18 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+
+// Defined in AddressSanitizer builds, which must be told when execution moves to another stack.
+#if defined(__SANITIZE_ADDRESS__)
+#define EOS_VM_ASAN_FIBERS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define EOS_VM_ASAN_FIBERS 1
+#endif
+#endif
+#ifdef EOS_VM_ASAN_FIBERS
+#include <sanitizer/common_interface_defs.h>
+#endif
 
 namespace eosio { namespace vm {
    class bounded_allocator {
@@ -75,7 +88,75 @@ namespace eosio { namespace vm {
             return nullptr;
          }
       }
+
+      /// Runs `f` on this stack when one was mapped, otherwise on the caller's stack.
+      ///
+      /// An exception `f` throws is rethrown on the caller's stack. A `siglongjmp` out of `f` must target a
+      /// `sigsetjmp` called inside `f`: glibc's fortified longjmp (`_FORTIFY_SOURCE`) aborts with "longjmp causes
+      /// uninitialized stack frame" on a jump to a lower stack pointer, which is what a jump from this mapping back
+      /// to a thread stack placed below it is.
+      ///
+      /// Only the x86_64 JIT maps a stack; elsewhere `_ptr` is always null and `f` runs on the caller's stack.
+      template <typename F>
+      void run(F&& f) {
+#ifdef __x86_64__
+         if (_ptr) {
+            // The switch carries no unwind information, so nothing may propagate through it.
+            std::exception_ptr error;
+            auto guarded = [&]() noexcept {
+               try { f(); } catch (...) { error = std::current_exception(); }
+            };
+#ifdef EOS_VM_ASAN_FIBERS
+            // AddressSanitizer tracks one stack per thread. Unless told about the switch, it measures a siglongjmp
+            // made on this stack against the caller's stack bounds, skips its cleanup ("ASan is ignoring requested
+            // __asan_handle_no_return") and leaves the redzones of the frames jumped over poisoned, which later
+            // reports as a false stack-buffer-overflow. Every siglongjmp out of `f` lands on this stack, so the
+            // switch is entered and left exactly once per call.
+            struct call {
+               decltype(guarded)& g;
+               const void* caller_bottom = nullptr;
+               std::size_t caller_size   = 0;
+            } c{guarded};
+            void* caller_fake_stack = nullptr;
+            __sanitizer_start_switch_fiber(&caller_fake_stack, _ptr, _size);
+            call_on_stack(static_cast<char*>(top()) - saved_sp_slot_size, [](void* data) {
+               auto& c = *static_cast<call*>(data);
+               __sanitizer_finish_switch_fiber(nullptr, &c.caller_bottom, &c.caller_size);
+               c.g();
+               __sanitizer_start_switch_fiber(nullptr, c.caller_bottom, c.caller_size);
+            }, &c);
+            __sanitizer_finish_switch_fiber(caller_fake_stack, nullptr, nullptr);
+#else
+            call_on_stack(static_cast<char*>(top()) - saved_sp_slot_size,
+                          [](void* data) { (*static_cast<decltype(guarded)*>(data))(); }, &guarded);
+#endif
+            if (error)
+               std::rethrow_exception(std::move(error));
+            return;
+         }
+#endif
+         f();
+      }
    private:
+#ifdef __x86_64__
+      /// Bytes kept at the top of the stack for the caller's stack pointer; a multiple of the ABI stack alignment.
+      static constexpr std::ptrdiff_t saved_sp_slot_size = 16;
+
+      /// Calls `fn(data)` with the stack pointer at `new_sp`, then returns on the caller's stack.
+      /// `new_sp` is 16-byte aligned and its slot holds the caller's stack pointer during the call.
+      [[gnu::noinline]] static void call_on_stack(void* new_sp, void (*fn)(void*), void* data) {
+         asm volatile("mov %%rsp, (%[new_sp]); "
+                      "mov %[new_sp], %%rsp; "
+                      "callq *%[fn]; "
+                      "mov (%%rsp), %%rsp; "      /* fn returns with rsp back at new_sp */
+                      : [fn] "+a"(fn), "+D"(data) /* inputs the call may clobber */
+                      : [new_sp] "r"(new_sp)
+                      : "memory", "cc", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3",
+                        "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+                        "xmm15", "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "st", "st(1)", "st(2)",
+                        "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+      }
+#endif
       void* _ptr = nullptr;
       std::size_t _size;
    };
