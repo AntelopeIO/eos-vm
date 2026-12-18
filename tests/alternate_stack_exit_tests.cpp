@@ -136,11 +136,12 @@ TEST_CASE("Early exits from the alternate stack reach a caller whose stack lies 
    using backend_t = backend<rhf_t, jit>;
    struct exit_host {
       backend_t*  bkend = nullptr;
-      /// Frame of the last `fail` call, which runs on the stack the generated code uses.
-      const void* host_call_frame = nullptr;
+      /// Frame of the last `fail` call, which runs on the stack the generated code uses. Kept as an integer: the
+      /// frame is gone by the time the test compares it.
+      std::uintptr_t host_call_frame = 0;
 
       void fail() {
-         host_call_frame = __builtin_frame_address(0);
+         host_call_frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
          throw host_failure{};
       }
       void reenter() { bkend->call(*this, "env", "trap"); }
@@ -169,7 +170,7 @@ TEST_CASE("Early exits from the alternate stack reach a caller whose stack lies 
 
 #if defined(__linux__)
    // The generated code ran on a mapping above the thread's stack, not on that stack.
-   REQUIRE(static_cast<const char*>(host.host_call_frame) >= thread.stack_end());
+   REQUIRE(host.host_call_frame >= reinterpret_cast<std::uintptr_t>(thread.stack_end()));
 #endif
    CHECK(host_throw == call_exit::host_exception);
    CHECK(trap == call_exit::trap);
